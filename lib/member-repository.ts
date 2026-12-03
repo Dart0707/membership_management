@@ -1,10 +1,11 @@
 import { supabase } from "@/lib/supabase";
-import type { AttendanceRecord, Member } from "@/lib/gym-members";
+import type { AttendanceRecord, Member, MembershipPlan } from "@/lib/gym-members";
 
 type MemberRow = {
   id: string;
   name: string;
-  email: string;
+  address: string;
+  email?: string;
   phone: string;
   plan: string;
   activity?: Member["activity"];
@@ -13,6 +14,21 @@ type MemberRow = {
   registration_date: string;
   expiry_date: string;
   check_ins: number;
+  remaining_passes?: number | null;
+  last_pass_date?: string | null;
+  last_check_in_date?: string | null;
+};
+
+type MembershipPlanRow = {
+  title: string;
+  description: string;
+  activity: MembershipPlan["activity"];
+  promo_type: "daily_pass" | "time_based";
+  pass_count: number | null;
+  duration_days: number;
+  price: number;
+  student_price: number | null;
+  is_custom: boolean;
 };
 
 export type MembershipRenewal = {
@@ -45,19 +61,37 @@ function toAttendanceRecord(row: AttendanceRow): AttendanceRecord {
   };
 }
 
+function toMembershipPlan(row: MembershipPlanRow): MembershipPlan {
+  return {
+    title: row.title,
+    description: row.description,
+    activity: row.activity,
+    promoType: row.promo_type,
+    passCount: row.pass_count,
+    durationDays: Number(row.duration_days),
+    price: Number(row.price),
+    studentPrice: row.student_price !== null ? Number(row.student_price) : null,
+    isCustom: row.is_custom,
+  };
+}
+
 function toMember(row: MemberRow): Member {
   return {
     id: row.id,
     name: row.name,
+    address: row.address ?? "",
     email: row.email,
     phone: row.phone,
     plan: row.plan,
     activity: row.activity ?? "Gym",
     isStudent: row.is_student ?? false,
-    price: row.price ?? 0,
+    price: Number(row.price ?? 0),
     registrationDate: row.registration_date,
     expiryDate: row.expiry_date,
     checkIns: row.check_ins,
+    remainingPasses: row.remaining_passes ?? null,
+    lastPassDate: row.last_pass_date ?? null,
+    lastCheckInDate: row.last_check_in_date ?? null,
   };
 }
 
@@ -65,7 +99,8 @@ function toRow(member: Member): MemberRow {
   return {
     id: member.id,
     name: member.name,
-    email: member.email,
+    address: member.address ?? "",
+    ...(member.email !== undefined ? { email: member.email } : {}),
     phone: member.phone,
     plan: member.plan,
     activity: member.activity,
@@ -74,7 +109,48 @@ function toRow(member: Member): MemberRow {
     registration_date: member.registrationDate,
     expiry_date: member.expiryDate,
     check_ins: member.checkIns,
+    remaining_passes: member.remainingPasses,
+    last_pass_date: member.lastPassDate ?? null,
+    last_check_in_date: member.lastCheckInDate ?? null,
   };
+}
+
+export async function fetchMembershipPlans(): Promise<MembershipPlan[] | null> {
+  if (!supabase) return null;
+
+  const { data, error } = await supabase
+    .from("membership_plans")
+    .select("title,description,activity,promo_type,pass_count,duration_days,price,student_price,is_custom")
+    .order("created_at", { ascending: true });
+
+  if (error) {
+    if (error.code === "PGRST205") return null;
+    throw new Error(`Unable to load membership plans: ${error.message}`);
+  }
+  return (data as MembershipPlanRow[]).map(toMembershipPlan);
+}
+
+export async function createMembershipPlan(plan: MembershipPlan): Promise<MembershipPlan> {
+  if (!supabase) return plan;
+
+  const { data, error } = await supabase
+    .from("membership_plans")
+    .insert({
+      title: plan.title,
+      description: plan.description,
+      activity: plan.activity,
+      promo_type: plan.promoType,
+      pass_count: plan.passCount,
+      duration_days: plan.durationDays,
+      price: plan.price,
+      student_price: plan.studentPrice,
+      is_custom: plan.isCustom,
+    })
+    .select()
+    .single();
+
+  if (error) throw new Error(`Unable to save custom plan to Supabase: ${error.message}`);
+  return toMembershipPlan(data as MembershipPlanRow);
 }
 
 export async function fetchMembers() {
@@ -82,7 +158,7 @@ export async function fetchMembers() {
 
   const { data, error } = await supabase
     .from("members")
-    .select("id,name,email,phone,plan,activity,is_student,price,registration_date,expiry_date,check_ins")
+    .select("id,name,email,address,phone,plan,activity,is_student,price,registration_date,expiry_date,check_ins,remaining_passes,last_pass_date,last_check_in_date")
     .order("registration_date", { ascending: false });
 
   if (error) throw new Error(`Unable to load members from Supabase: ${error.message}`);
@@ -94,7 +170,7 @@ export async function fetchMemberByLogin(phone: string, username: string) {
 
   const { data, error } = await supabase
     .from("members")
-    .select("id,name,email,phone,plan,activity,is_student,price,registration_date,expiry_date,check_ins")
+    .select("id,name,email,address,phone,plan,activity,is_student,price,registration_date,expiry_date,check_ins,remaining_passes,last_pass_date,last_check_in_date")
     .eq("phone", phone);
 
   if (error) throw new Error(`Unable to verify member login: ${error.message}`);
@@ -115,8 +191,6 @@ export async function fetchAttendance() {
     .order("checked_in_at", { ascending: false });
 
   if (error) {
-    // Attendance was added after the original schema. Keep local-only mode working
-    // until the optional Supabase migration has been run.
     if (error.code === "PGRST205") return null;
     throw new Error(`Unable to load attendance from Supabase: ${error.message}`);
   }
@@ -164,4 +238,24 @@ export async function deleteMemberFromDatabase(memberId: string) {
 
   const { error } = await supabase.from("members").delete().eq("id", memberId);
   if (error) throw new Error(`Unable to delete member from Supabase: ${error.message}`);
+}
+
+export async function deleteMembershipPlan(title: string) {
+  if (!supabase) return;
+
+  const { error } = await supabase.from("membership_plans").delete().eq("title", title);
+  if (error) throw new Error(`Unable to delete membership plan from Supabase: ${error.message}`);
+}
+export async function checkInPassOncePerDay(memberId: string): Promise<{member: Member; attendance: AttendanceRecord; consumed: boolean} | null> {
+  if (!supabase) return null;
+  const { data, error } = await supabase.rpc("check_in_pass_once_per_day", { p_member_id: memberId });
+  if (error) throw new Error(`Unable to check in: ${error.message}`);
+  return {member: toMember(data.member as MemberRow), attendance: toAttendanceRecord(data.attendance as AttendanceRow), consumed: data.consumed};
+}
+
+export async function checkInMemberOncePerDay(memberId: string): Promise<{member: Member; attendance: AttendanceRecord; alreadyToday: boolean} | null> {
+  if (!supabase) return null;
+  const {data, error} = await supabase.rpc("check_in_member_once_per_day", {p_member_id: memberId});
+  if (error) throw new Error(`Unable to check in: ${error.message}`);
+  return {member: toMember(data.member as MemberRow), attendance: toAttendanceRecord(data.attendance as AttendanceRow), alreadyToday: data.already_today};
 }
